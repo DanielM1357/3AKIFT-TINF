@@ -1,6 +1,13 @@
 #include "main.h"
 #include "stm32f4xx_it.h"
 
+extern TIM_HandleTypeDef htim10;
+
+void TIM1_UP_TIM10_IRQHandler(void)
+{
+  HAL_TIM_IRQHandler(&htim10);
+}
+
 void EXTI1_IRQHandler(void)
 {
   HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1);
