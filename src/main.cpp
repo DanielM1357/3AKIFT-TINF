@@ -30,6 +30,13 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     }
 }
 
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM10) { // TIM10 als "Timebase Source" (statt SysTick -> FreeRTOS)
+    HAL_IncTick();
+  }
+}
+
 uint16_t Read_ADC_PA0(void) {
     uint16_t adc_val = 0;                  // Messwert-Puffer
     HAL_ADC_Start(&hadc1);                 // Einzelmessung starten
