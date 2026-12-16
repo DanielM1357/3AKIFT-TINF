@@ -41,19 +41,21 @@ void UsageFault_Handler(void)
   }
 }
 
+/* removed - would collide with FreeRTOS port.c and cmsis_os2.c
 void SVC_Handler(void)
 {
 }
+*/
 
 void DebugMon_Handler(void)
 {
 }
 
+/* removed - would collide with FreeRTOS port.c and cmsis_os2.c
 void PendSV_Handler(void)
 {
 }
-
 void SysTick_Handler(void)
 {
   HAL_IncTick();
-}
+} */
