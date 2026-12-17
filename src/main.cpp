@@ -1,17 +1,76 @@
 #include "main.h"
-#include "math.h"
 #include "stdio.h"
 #include "TP.hpp"
 #include "7Seg.h"                          // 7-Segment-Bibliothek einbinden
-#include "cmsis_os.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
 
 ADC_HandleTypeDef hadc1;                   // ADC1-Handle
 UART_HandleTypeDef huart2;                 // UART2-Handle (Virtual COM Port)
+QueueHandle_t xFilterQueue;                // Globales Handle für 1-Element-Mailbox
+TP_1O filter(0.020f);                      // Tiefpassfilter 1. Ordnung GLOBAL anlegen
 
-void SystemClock_Config(void);
+static void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_USART2_UART_Init(void);
+uint16_t Read_ADC_PA0(void); // forward declaration
+
+/* --- 1. DSP-Task (Hohe Priorität, exaktes Zeitraster) --- */
+void Task_DSP(void *argument)
+{
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xPeriod = pdMS_TO_TICKS(10); // exakt 100 Hz Abtastrate
+
+    while(1) {
+        uint16_t adc_raw = Read_ADC_PA0();        // Analogwert an PA0 einlesen
+        float adc_val = static_cast<float>(adc_raw);
+        filter.calc(adc_val); // Filterausgang berechnen
+        // xQueueOverwrite(xFilterQueue, &adc_raw); // so ist es falsch: uint16 (2 Byte) statt float (4 Byte) -> Müll empfangen
+        xQueueOverwrite(xFilterQueue, &adc_val); // aktuellen Wert in die Mailbox schreiben (blockiert nie!)
+        vTaskDelayUntil(&xLastWakeTime, xPeriod); // Absolutes Warten für konstante Abtastfrequenz ohne Drift
+        // RTOS überschreibt xLastWakeTime intern bei jedem Task_DSP-Aufruf, schläft bis bis (xLastWakeTime + 10 ms)
+    }
+}
+
+/* --- 2. Display-Task (Mittlere Priorität, flackerfreies Multiplexing) --- */
+void Task_Display(void *argument)
+{
+    float valueToShow = 0.0f;
+    uint8_t A2_old_state = 1;                // Vorzustand Taster A2 (Aktiv-Low)
+    uint8_t A3_old_state = 1;                // Vorzustand Taster A3 (Aktiv-Low)    
+
+    while(1) {
+        uint8_t A2_act_state = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_4);
+        uint8_t A3_act_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0);
+        if ((A2_act_state == 0) && (A2_old_state == 1)) { // Flankenerkennung Taster A2
+          filter.alpha(filter.alpha() - 0.005f);        // alpha-Wert verringern
+        }
+        if ((A3_act_state == 0) && (A3_old_state == 1)) { // Flankenerkennung Taster A3
+          filter.alpha(filter.alpha() + 0.005f);        // alpha-Wert vergroessern
+        }
+        A2_old_state = A2_act_state; 
+        A3_old_state = A3_act_state;
+
+        //xQueuePeek(xFilterQueue, &valueToShow, 0); // Aktuellsten Wert lesen, ohne ihn aus der Queue zu entfernen
+        WriteFloatToSegment(filter.alpha()); // alpha (z. B. 0.020) auf 7-Segment anzeigen
+        vTaskDelay(pdMS_TO_TICKS(10));  // Verzögerung 10 ms -> 1.) für old_state und 2.) für Display-Refresh
+    }
+}
+
+/* --- 3. Serial-Task (Niedrige Priorität, darf blockieren) --- */
+void Task_Serial(void *argument)
+{
+    float valueToPrint = 0.0f;
+
+    while(1) {
+        if (xQueuePeek(xFilterQueue, &valueToPrint, 0) == pdTRUE) {
+            printf("%f,%f\r\n", valueToPrint, filter.y);
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
 
 extern "C" int _write(int file, char *ptr, int len) {
     HAL_UART_Transmit(&huart2, (uint8_t *)ptr, len, 100); // printf ueber UART2 senden
@@ -30,8 +89,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     }
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
   if (htim->Instance == TIM10) { // TIM10 als "Timebase Source" (statt SysTick -> FreeRTOS)
     HAL_IncTick();
   }
@@ -47,50 +105,41 @@ uint16_t Read_ADC_PA0(void) {
     return adc_val;
 }
 
-int main(void)
-{
+int main(void) {
   HAL_Init();                              // HAL initialisieren
   SystemClock_Config();                    // Systemtakt (84 MHz) konfigurieren
   MX_GPIO_Init();                          // GPIOs inkl. 7-Segment-Pins initialisieren
   MX_ADC1_Init();                          // ADC1 (PA0) initialisieren
-  MX_USART2_UART_Init();                   // UART2 (921600 Baud) initialisieren
+  MX_USART2_UART_Init();                   // UART2 initialisieren (9600 Baud) 
 
-  uint16_t adc_raw = 0;                    // Aktueller ADC-Rohwert
-  uint8_t A2_old_state = 1;                // Vorzustand Taster A2 (Aktiv-Low)
-  uint8_t A3_old_state = 1;                // Vorzustand Taster A3 (Aktiv-Low)
-  float filter_coeff = 0.020f;             // Startwert fuer Filterkoeffizient alpha
-  TP_1O filter(filter_coeff);              // Tiefpassfilter 1. Ordnung anlegen
+  // 1. Mailbox-Queue für genau 1 float anlegen
+  xFilterQueue = xQueueCreate(1, sizeof(float));
 
-  while (1)
-  {
-      adc_raw = Read_ADC_PA0();            // Analogwert an PA0 einlesen
-      filter.calc(static_cast<float>(adc_raw)); // Filterausgang berechnen
+  // 2. Tasks mit abgestuften Prioritäten erstellen (je höher xPriority, desto wichtiger)
+  BaseType_t ok = pdPASS;
+  ok &= xTaskCreate(Task_DSP,     "DSP",     256, NULL, 3, NULL);
+  ok &= xTaskCreate(Task_Display, "Display", 256, NULL, 2, NULL);
+  ok &= xTaskCreate(Task_Serial,  "Serial",  512, NULL, 1, NULL); //  512 * sizeof(StackType_t) = 2048 Byte auf STM32F4
+  configASSERT(ok == pdPASS);
+  // xTaskCreate(TaskFunction_t pxTaskCode, const char *pcName, uint16_t usStackDepth, void *pvParameters, UBaseType_t xPriority, TaskHandle_t *pxCreatedTask)
 
-      if ((HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_4) == 0) && (A2_old_state == 1)) {
-        filter_coeff -= 0.010f;            // alpha um 0.010 senken
-        filter.alpha(filter_coeff);        // Neuen alpha-Wert pruefen/setzen
-        filter_coeff = filter.alpha();     // Gueltigen Wert zuruecklesen
-      }
-      if ((HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0) == 0) && (A3_old_state == 1)) {
-        filter_coeff += 0.010f;            // alpha um 0.010 erhoehen
-        filter.alpha(filter_coeff);        // Neuen alpha-Wert pruefen/setzen
-        filter_coeff = filter.alpha();     // Gueltigen Wert zuruecklesen
-      }
+  // 3. Scheduler starten (kehrt nie zurück!)
+  vTaskStartScheduler();  // pre-emptives Multitasking! ()
 
-      A2_old_state = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_4); // Flankenerkennung Taster A2
-      A3_old_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_0); // Flankenerkennung Taster A3
+  while (1)   {
+      printf("Ende Gelände!!!\n");    // Wird nie erreicht, solange genug Heap für die Tasks vorhanden ist
+      // HAL_GPIO_TogglePin(GPIOA, D1_Pin); // Status-LED D1 umschalten
+           
+      // WriteIntToSegment(-42,0);
+      // HAL_Delay(1);
+      // vTaskDelay(pdMS_TO_TICKS(50));
 
-      //WriteFloatToSegment(filter.alpha()); // alpha (z. B. 0.020) auf 7-Segment anzeigen
-      WriteIntToSegment(-42,0);
-      // HAL_Delay(50);
-      vTaskDelay(pdMS_TO_TICKS(50));
+      // printf("%u,%d\n", adc_raw, static_cast<int>(filter.y)); // Rohwert & Filterwert per UART
 
-      printf("%u,%d\n", adc_raw, static_cast<int>(filter.y)); // Rohwert & Filterwert per UART
   }
 }
 
-void SystemClock_Config(void)
-{
+void SystemClock_Config(void) {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
@@ -106,8 +155,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLN = 336;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
   RCC_OscInitStruct.PLL.PLLQ = 7;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)   {
     Error_Handler();
   }
 
@@ -118,14 +166,12 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
-  {
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)   {
     Error_Handler();
   }
 }
 
-static void MX_ADC1_Init(void)
-{
+static void MX_ADC1_Init(void) {
   ADC_ChannelConfTypeDef sConfig = {0};
 
   hadc1.Instance = ADC1;                   // ADC1-Instanz
@@ -140,38 +186,33 @@ static void MX_ADC1_Init(void)
   hadc1.Init.NbrOfConversion = 1;
   hadc1.Init.DMAContinuousRequests = DISABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK)
-  {
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)   {
     Error_Handler();
   }
 
   sConfig.Channel = ADC_CHANNEL_0;         // Kanal 0 = PA0
   sConfig.Rank = 1;
   sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES; // Abtastzeit 84 Zyklen
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)   {
     Error_Handler();
   }
 }
 
-static void MX_USART2_UART_Init(void)
-{
+static void MX_USART2_UART_Init(void) {
   huart2.Instance = USART2;                // USART2-Instanz
-  huart2.Init.BaudRate = 921600;           // Baudrate 921600 bps
+  huart2.Init.BaudRate = 9600;           // Baudrate 921600 bps
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;
   huart2.Init.Mode = UART_MODE_TX_RX;      // Senden und Empfangen
   huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart2) != HAL_OK)
-  {
+  if (HAL_UART_Init(&huart2) != HAL_OK)   {
     Error_Handler();
   }
 }
 
-static void MX_GPIO_Init(void)
-{
+static void MX_GPIO_Init(void) {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
 
   __HAL_RCC_GPIOC_CLK_ENABLE();            // GPIOC-Takt einschalten
@@ -224,8 +265,7 @@ static void MX_GPIO_Init(void)
   HAL_NVIC_EnableIRQ(EXTI1_IRQn);         // EXTI1 im NVIC freigeben
 }
 
-void Error_Handler(void)
-{
+void Error_Handler(void) {
   __disable_irq();                         // Interrupts sperren
   while (1)
   {
